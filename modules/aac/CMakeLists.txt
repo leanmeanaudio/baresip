@@ -19,4 +19,8 @@ endif()
 
 target_include_directories(${PROJECT_NAME} PRIVATE ${AAC_INCLUDE_DIRS})
 target_link_libraries(${PROJECT_NAME} PRIVATE ${AAC_LIBRARIES})
-target_compile_options(${PROJECT_NAME} PRIVATE -Wno-unused-function)
+# cl rejects the GCC/Clang spelling outright (D8021: it parses /W + "no-unused-function"),
+# so the suppression is gated the way modules/dshow gates its own compiler options.
+if(NOT MSVC)
+    target_compile_options(${PROJECT_NAME} PRIVATE -Wno-unused-function)
+endif()
