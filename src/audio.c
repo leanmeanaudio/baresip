@@ -49,9 +49,15 @@
  *</pre>
  */
 
+/* LAMA: MAX_CHANNELS was 2 upstream, which sized every per-packet audio buffer
+ * for a stereo call. The `multiopus` codec carries up to 32 channels in one
+ * stream, and a 14-channel 10 ms frame (6720 samples) already overruns the
+ * 5760-sample buffers the stereo bound produced - the first packet of a wide
+ * call faulted. 32 makes AUDIO_SAMPSZ 92160 samples, i.e. 180 kB per direction
+ * at S16LE, allocated once per call in aurecv_alloc() and for autx.sampv. */
 enum {
 	MAX_SRATE       = 48000,  /* Maximum sample rate in [Hz] */
-	MAX_CHANNELS    =     2,  /* Maximum number of channels  */
+	MAX_CHANNELS    =    32,  /* Maximum number of channels  */
 	MAX_PTIME       =    60,  /* Maximum packet time in [ms] */
 
 	AUDIO_SAMPSZ    = MAX_SRATE * MAX_CHANNELS * MAX_PTIME / 1000,
