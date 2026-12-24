@@ -60,6 +60,8 @@ enum {
 	MAX_CHANNELS    =    32,  /* Maximum number of channels  */
 	MAX_PTIME       =    60,  /* Maximum packet time in [ms] */
 
+	TELEV_PTIME_MIN =    10,  /* Minimum time between events  */
+
 	AUDIO_SAMPSZ    = MAX_SRATE * MAX_CHANNELS * MAX_PTIME / 1000,
 };
 
@@ -130,6 +132,7 @@ struct audio {
 	struct audio_recv *aur;       /**< Audio Receiver                  */
 	struct stream *strm;          /**< Generic media stream            */
 	struct telev *telev;          /**< Telephony events                */
+	uint32_t telev_ptime;         /**< Time between events [ms]        */
 	struct config_audio cfg;      /**< Audio configuration             */
 	bool started;                 /**< Stream is started flag          */
 	bool level_enabled;           /**< Audio level RTP ext. enabled    */
@@ -788,6 +791,8 @@ int audio_alloc(struct audio **ap, struct list *streaml,
 	if (err)
 		goto out;
 
+	a->telev_ptime = ptime;
+
 	err = add_telev_codec(a);
 	if (err)
 		goto out;
@@ -861,18 +866,32 @@ int audio_enable_level(struct audio *au)
 }
 
 
+/* A telephone event lasts nine packets: with a short ptime it goes out with
+ * every second or third packet, so that a key lasts 90 ms or more */
+static uint32_t telev_interval(uint32_t ptime)
+{
+	return (TELEV_PTIME_MIN + ptime - 1) / ptime;
+}
+
+
 static int tx_thread(void *arg)
 {
 	struct audio *a = arg;
 	struct autx *tx = &a->tx;
-	uint64_t ts = 0;
+	uint64_t ts = 0;              /* [us] */
+	uint32_t n = 0;
 
 	mtx_lock(tx->mtx);
 	while (re_atomic_rlx(&tx->thr.run)) {
 		uint64_t now;
 
 		mtx_unlock(tx->mtx);
-		sys_msleep(4);
+
+		/* No sleep while behind: a short ptime cannot catch up at
+		 * one packet per wakeup */
+		if (!ts || ts > tmr_jiffies_usec())
+			sys_msleep(4);
+
 		mtx_lock(tx->mtx);
 
 		if (!re_atomic_rlx(&tx->aubuf_started)) {
@@ -885,7 +904,7 @@ static int tx_thread(void *arg)
 
 		mtx_unlock(tx->mtx);
 
-		now = tmr_jiffies();
+		now = tmr_jiffies_usec();
 		if (!ts)
 			ts = now;
 
@@ -905,7 +924,17 @@ static int tx_thread(void *arg)
 			      " (total %llu)\n", tx->stats.aubuf_underrun);
 		}
 
-		ts += tx->ptime;
+		/* At 44.1 kHz, 4 ms hold 176 samples: a little less than 4 ms */
+		mtx_lock(tx->mtx);
+		ts += tx->psize / aufmt_sample_size(tx->src_fmt) * 1000000ULL /
+			(tx->ausrc_prm.srate * tx->ausrc_prm.ch);
+		bool telev_due = ++n >= telev_interval(tx->ptime);
+		mtx_unlock(tx->mtx);
+
+		if (!telev_due)
+			goto loop;
+
+		n = 0;
 
 		/* Exact timing: send Telephony-Events from here.
 		 * Be aware check_telev sets tx->mtx, so it must released!
@@ -1364,11 +1393,34 @@ int audio_encoder_set(struct audio *a, const struct aucodec *ac,
 	stream_update_encoder(a->strm, pt_tx);
 	mtx_unlock(a->tx.mtx);
 
-	telev_set_srate(a->telev, ac->crate);
-
+	mtx_lock(tx->mtx);
 	/* use a codec-specific ptime */
 	if (ac->ptime)
 		tx->ptime = ac->ptime;
+
+	/* 0 until the source starts, which sets it */
+	tx->psize = aufmt_sample_size(tx->src_fmt) *
+		au_calc_nsamp(tx->ausrc_prm.srate, tx->ausrc_prm.ch,
+			      tx->ptime);
+	mtx_unlock(tx->mtx);
+
+	/* A key in progress while the packet time changes is lost */
+	const uint32_t telev_ptime = tx->ptime * telev_interval(tx->ptime);
+	if (telev_ptime != a->telev_ptime) {
+		struct telev *telev = NULL;
+
+		err = telev_alloc(&telev, telev_ptime);
+		if (err)
+			return err;
+
+		mtx_lock(tx->mtx);
+		mem_deref(a->telev);
+		a->telev = telev;
+		mtx_unlock(tx->mtx);
+		a->telev_ptime = telev_ptime;
+	}
+
+	telev_set_srate(a->telev, ac->crate);
 
 	return err;
 }
